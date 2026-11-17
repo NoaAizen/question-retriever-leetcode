@@ -16,6 +16,9 @@ import { db, functions } from '../firebase/config';
 import { Question, TopicTag } from '../models/Question';
 import { createRetrievedQuestion, AISummary } from '../models/RetrievedQuestion';
 
+// Max time to wait for the AI summary before finishing mark-as-sent
+const SUMMARY_TIMEOUT_MS = 10_000;
+
 // Collection references
 const questionsCol = collection(db, 'questions');
 const retrievedQuestionsCol = collection(db, 'retrievedQuestions');
@@ -186,20 +189,37 @@ export const markQuestionAsSent = async (question: Question & { id: string }): P
       return retrievedDocId;
     }
 
-    // Write to Firestore immediately so the UI updates fast
     const retrievedQuestion = createRetrievedQuestion(question);
     const retrievedDoc = await addDoc(retrievedQuestionsCol, retrievedQuestion);
     console.log(`Question "${question.title}" marked as sent with ID: ${retrievedDoc.id}`);
 
-    // Generate AI summary in the background — don't block the user
-    getAISummary(question).then(async (aiSummary) => {
-      if (aiSummary) {
-        await updateDoc(doc(retrievedQuestionsCol, retrievedDoc.id), { aiSummary });
-        console.log(`AI summary added for: ${question.title}`);
-      }
-    }).catch((error) => {
-      console.error("Background AI summary failed:", error);
+    // Wait for the AI summary, but no longer than SUMMARY_TIMEOUT_MS so the button never hangs.
+    // A slow or failed summary must not fail the send; a late one is still saved when it arrives.
+    const saveSummary = async (aiSummary: AISummary | null) => {
+      if (!aiSummary) return;
+      await updateDoc(doc(retrievedQuestionsCol, retrievedDoc.id), { aiSummary });
+      console.log(`AI summary added for: ${question.title}`);
+    };
+
+    const summaryPromise = getAISummary(question);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<'timeout'>((resolve) => {
+      timer = setTimeout(() => resolve('timeout'), SUMMARY_TIMEOUT_MS);
     });
+
+    try {
+      const result = await Promise.race([summaryPromise, timeout]);
+      if (result === 'timeout') {
+        console.warn(`AI summary for "${question.title}" took over ${SUMMARY_TIMEOUT_MS / 1000}s, saving it later`);
+        summaryPromise.then(saveSummary).catch((error) => console.error("Late AI summary failed:", error));
+      } else {
+        await saveSummary(result);
+      }
+    } catch (error) {
+      console.error("AI summary failed:", error);
+    } finally {
+      clearTimeout(timer);
+    }
 
     return retrievedDoc.id;
   } catch (error) {
